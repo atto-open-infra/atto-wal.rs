@@ -39,3 +39,11 @@ Rust first; progressively adopt Atto as compiler and runtime support mature. Att
 ## Contributing
 
 Build instructions will be published when code exists. Use pull requests and identify AI model/flavor in AI-assisted commits and PR metadata. Do not claim production readiness without evidence.
+
+## Language-native durable computing and self-hosting
+
+This component implements mechanisms behind public Atto core/standard-library contracts; syntax, types and effects are normative in atto-spec, not this README. Support versioned checksummed log, durable flush and replay latency. Durable actors have stable typed identities, owned heaps and optional per-actor SQLite databases; persistent state and eligible stackless continuations must be versioned and serializable. Local disk, S3/GCS and peer replication are explicit profiles with distinct failure guarantees. Never acknowledge durability before the selected contract is satisfied. Use fencing, idempotency and crash recovery; external effects are not automatically exactly once. No mandatory Kubernetes, OCI, external database or collector; integrate into a single-binary self-hosted distribution where applicable. Public components must not depend on private infrastructure.
+
+## Implementation and telemetry gates
+
+Rust first, progressively adopt Atto; full AOT, zero-GC capable deterministic reclamation, no interpreter fallback; JIT only for optimization/instrumentation. Python is blacklisted in source, tests, scripts, build and CI; enforce automatically. Pin dependencies, use least privilege, record AI provenance and qualify negative tests, cancellation and bounded resources. Use atto-telemetry.rs for bounded OpenTelemetry instrumentation of versioned checksummed log, durable flush and replay latency; propagate W3C context, link durable segments, redact secrets, bound metric cardinality and isolate tenants. Optional OTLP export must not compromise correctness. Distinguish proposed from implemented and verified capabilities.
