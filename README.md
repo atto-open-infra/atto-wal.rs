@@ -1,6 +1,8 @@
 # atto-wal.rs
 
-Write-ahead logging and crash recovery. Public reusable component of [Atto Open Infra](https://github.com/atto-open-infra). Initial design; capabilities are planned, not verified.
+Write-ahead logging and crash recovery. Public reusable component of [Atto Open Infra](https://github.com/atto-open-infra).
+
+**Implemented:** one shared log with group commit, recovery and trimming, for one host. The [contract](docs/CONTRACT.md) has its rules, its limits and a comparison with SQLite. Run `cargo test`. Everything else on this page is planned, not verified.
 
 ## Architecture and interfaces
 
