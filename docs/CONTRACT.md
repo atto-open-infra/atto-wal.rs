@@ -48,18 +48,32 @@ Durable means on this node's disk. It does not mean committed: Raft decides that
 ## Compared with SQLite
 
 It is **not faster than SQLite** when SQLite also puts waiting callers in one
-transaction. Two runs on a busy Apple M4 Max, 200-byte records, commits per
-second:
+transaction. Commits per second with 200-byte records, lowest and highest of
+three rounds.
+
+Linux, GitHub-hosted runner:
 
 | Callers per sync | atto-wal | SQLite, one transaction | SQLite, one each |
 |---|---|---|---|
-| 1 | 128, 164 | 151, 158 | 197, 141 |
-| 8 | 1658, 1029 | 1482, 1268 | 186, 152 |
-| 64 | 10941, 7801 | 6459, 7031 | 59, 132 |
-| 512 | 20455, 33379 | 28632, 27219 | 114, 163 |
+| 1 | 5464–6184 | 8633–9192 | 9273–9380 |
+| 8 | 37069–41970 | 66772–71129 | 6879–9805 |
+| 64 | 192070–208030 | 254953–270376 | 4470–9257 |
+| 512 | 355181–450460 | 434948–510195 | 8334–9708 |
 
-The gain comes from sharing the sync. So SQLite stays the default provider, and
-nothing should move to this log for speed alone.
+Apple M4 Max, busy with other work, full disk flush:
+
+| Callers per sync | atto-wal | SQLite, one transaction | SQLite, one each |
+|---|---|---|---|
+| 1 | 102–184 | 107–164 | 127–180 |
+| 8 | 931–1405 | 849–1155 | 109–146 |
+| 64 | 5944–8419 | 6460–10243 | 93–174 |
+| 512 | 23871–28776 | 22320–38118 | 106–166 |
+
+SQLite is faster in every Linux round. On the Mac the disk flush takes nearly all
+the time and neither is ahead. The gain comes from sharing the sync. So SQLite
+stays the default provider, and nothing should move to this log for speed.
+
+Run it with `cargo run --release --example compare`.
 
 ## Tests
 
