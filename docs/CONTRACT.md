@@ -18,6 +18,9 @@ about actors, epochs or quorums.
   work until it is opened again.
 - **Opening proves everything again.** Records that nothing shows to be synced
   are copied to a new file and synced before anyone sees them.
+- **Creating never recovers an existing log.** An existing segment returns `Exists`
+  without disk changes. Only canonical segment names with an extra `.new`
+  suffix are reserved for temporary files.
 - **Files are never changed in place.** Batches are added at the end. A new file
   gets its real name only when it is complete, and from its first position on it
   replaces whatever older files hold.
@@ -27,6 +30,8 @@ about actors, epochs or quorums.
 - **Trimming needs readers.** `trim` removes whole files that every registered
   reader has passed. Without readers it removes nothing. Readers are not
   stored, so register them all after `open`.
+  A reader position beyond the durable end returns `Limit` and leaves the
+  previous retention position in place.
 - **`Full` and `Limit` write nothing.**
 
 Durable means on this node's disk. It does not mean committed: Raft decides that.

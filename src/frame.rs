@@ -125,6 +125,9 @@ pub fn search<'a>(
 /// The records of a frame that `at` accepted.
 pub fn records(frame: &[u8]) -> Option<Vec<Record>> {
     let (count, mut rest) = frame.get(FRAME..)?.split_first_chunk()?;
+    if *count == [0; 4] {
+        return None;
+    }
     let mut item = || {
         let (length, body) = rest.split_first_chunk()?;
         let (item, after) = body.split_at_checked(u32::from_be_bytes(*length) as usize)?;

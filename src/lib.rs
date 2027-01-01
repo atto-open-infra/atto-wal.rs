@@ -136,19 +136,18 @@ pub struct Log<D: Disk> {
 impl<D: Disk> Log<D> {
     /// Start a new log. Use a random ID, and do not show it to guest code.
     pub fn create(disk: D, id: LogId, limits: Limits) -> Result<Self> {
-        match Self::open(disk, id, limits) {
-            Err((disk, Error::Missing)) => {
-                // Left by a `create` that never finished.
-                for name in disk.list()?.iter().filter(|n| n.ends_with(TEMPORARY)) {
-                    disk.remove(name)?;
-                }
-                let segments = vec![new_segment(&disk, &id, 1, 1, &[])?];
-                Ok(Self::with(disk, id, limits, segments, Index::new()))
-            }
-            Ok(_) => Err(Error::Exists),
-            Err((_, Error::WrongLog)) => Err(Error::Exists),
-            Err((_, error)) => Err(error),
+        // Opening publishes a new segment. An unsuccessful create must not
+        // recover, clean up or otherwise change an existing log.
+        let names = disk.list()?;
+        if names.iter().any(|name| Header::from_name(name).is_some()) {
+            return Err(Error::Exists);
         }
+        if limits.total < HEADER as u64 {
+            return Err(Error::Full);
+        }
+        remove_temps(&disk, &names)?;
+        let segments = vec![new_segment(&disk, &id, 1, 1, &[])?];
+        Ok(Self::with(disk, id, limits, segments, Index::new()))
     }
 
     /// The last position that is safe against power loss.
@@ -170,17 +169,28 @@ impl<D: Disk> Log<D> {
     /// success only after `sync_through` returns for this position.
     pub fn append(&mut self, batch: &[Record]) -> Result<u64> {
         self.usable()?;
-        let bytes: usize = batch
+        let bytes = batch
             .iter()
-            .map(|r| r.stream.len() + r.data.len() + 8)
-            .sum();
-        if batch.is_empty() || bytes > self.limits.batch {
+            .try_fold(0usize, |sum, r| {
+                sum.checked_add(8)?
+                    .checked_add(r.stream.len())?
+                    .checked_add(r.data.len())
+            })
+            .ok_or(Error::Limit)?;
+        // The encoded body includes a four-byte count and must fit a u32.
+        if batch.is_empty() || bytes > self.limits.batch || bytes > u32::MAX as usize - 4 {
             return Err(Error::Limit);
         }
         let turn = self.active().size >= self.limits.segment;
-        let extra = frame::FRAME + 4 + bytes + if turn { HEADER } else { 0 };
-        if self.size() + extra as u64 > self.limits.total {
+        let overhead = frame::FRAME + 4 + if turn { HEADER } else { 0 };
+        let extra = bytes.checked_add(overhead).ok_or(Error::Limit)?;
+        if extra as u64 > self.limits.total.saturating_sub(self.size()) {
             return Err(Error::Full);
+        }
+        // Reserve a successor for recovery, including after the last rotation.
+        if self.last() >= u64::MAX - 1 || (turn && self.active().header.generation >= u64::MAX - 1)
+        {
+            return Err(Error::Limit);
         }
         self.failed = true;
         if turn {
@@ -264,6 +274,10 @@ impl<D: Disk> Log<D> {
     /// Declare that `reader` still needs everything after `position`. Readers
     /// are not stored: register them all again after `open`, before `trim`.
     pub fn retain(&mut self, reader: &str, position: u64) -> Result<()> {
+        self.usable()?;
+        if position > self.durable {
+            return Err(Error::Limit);
+        }
         if position.saturating_add(1) < self.first() {
             return Err(Error::Trimmed {
                 first: self.first(),
@@ -352,6 +366,19 @@ impl<D: Disk> Log<D> {
         self.segments.push(segment);
         Ok(())
     }
+}
+
+fn remove_temps<D: Disk>(disk: &D, names: &[String]) -> io::Result<()> {
+    for name in names {
+        if name
+            .strip_suffix(TEMPORARY)
+            .and_then(Header::from_name)
+            .is_some()
+        {
+            disk.remove(name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Create a file holding `frames`. It is complete and synced before it gets its

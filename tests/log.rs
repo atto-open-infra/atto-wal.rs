@@ -262,6 +262,7 @@ fn a_failed_sync_is_final() {
     assert!(matches!(log.sync_through(2), Err(Error::Failed)));
     assert!(matches!(log.append(&one("a", "3")), Err(Error::Failed)));
     assert!(matches!(log.trim(), Err(Error::Failed)));
+    assert!(matches!(log.retain("reader", 0), Err(Error::Failed)));
     // The cache still shows record 2. Opening makes it durable for real.
     drop(log);
     assert_eq!(texts(&open(&sim).unwrap(), "a", 0).len(), 2);
@@ -314,4 +315,109 @@ fn a_batch_in_the_wrong_place_is_refused() {
         open(&sim),
         Err(Error::CorruptHistory { position: 2 })
     ));
+}
+
+#[test]
+fn create_is_not_recovery_and_cleanup_only_removes_log_temps() {
+    use atto_wal::Disk;
+    let sim = Sim::new(1);
+    sim.create("notes.new").unwrap();
+    sim.create("0000000000000001-0000000000000001.wal.new")
+        .unwrap();
+    let mut log = Log::create(sim.clone(), ID, SMALL).unwrap();
+    log.append(&one("a", "first")).unwrap();
+    drop(log);
+    assert_eq!(
+        sim.names(),
+        ["0000000000000001-0000000000000001.wal", "notes.new"]
+    );
+    let before = sim.names();
+    assert!(matches!(
+        Log::create(sim.clone(), ID, SMALL),
+        Err(Error::Exists)
+    ));
+    assert_eq!(sim.names(), before);
+    assert_eq!(open(&sim).unwrap().last(), 1);
+    assert!(sim.names().contains(&"notes.new".to_string()));
+}
+
+#[test]
+fn duplicate_create_does_not_republish_the_tail() {
+    let sim = filled();
+    let before = sim.names();
+    assert!(matches!(
+        Log::create(sim.clone(), ID, SMALL),
+        Err(Error::Exists)
+    ));
+    assert_eq!(sim.names(), before);
+}
+
+#[test]
+fn a_future_cursor_cannot_release_history_after_more_writes() {
+    let sim = filled();
+    let mut log = open(&sim).unwrap();
+    log.retain("reader", 0).unwrap();
+    log.append(&one("a", "pending")).unwrap();
+    assert!(matches!(log.retain("reader", 9), Err(Error::Limit)));
+    assert!(matches!(log.retain("reader", u64::MAX), Err(Error::Limit)));
+    log.sync_through(9).unwrap();
+    assert_eq!(log.trim().unwrap(), 1);
+}
+
+#[test]
+fn a_valid_frame_in_the_wrong_tail_slot_is_not_a_torn_write() {
+    let sim = Sim::new(1);
+    let mut log = Log::create(sim.clone(), ID, SMALL).unwrap();
+    log.append(&one("a", "one")).unwrap();
+    log.append(&one("a", "two")).unwrap();
+    log.sync_through(2).unwrap();
+    drop(log);
+    let before = sim.names();
+    sim.overwrite(&before[0], |b| {
+        let length = (b.len() - 48) / 2;
+        b.copy_within(48..48 + length, 48 + length);
+    });
+    assert!(matches!(
+        open(&sim),
+        Err(Error::CorruptHistory { position: 2 })
+    ));
+    assert_eq!(sim.names(), before);
+}
+
+#[test]
+fn invalid_generation_and_header_budget_never_write() {
+    use atto_wal::Disk;
+    let sim = Sim::new(1);
+    let tiny = Limits { total: 47, ..SMALL };
+    assert!(matches!(
+        Log::create(sim.clone(), ID, tiny),
+        Err(Error::Full)
+    ));
+    assert!(sim.names().is_empty());
+    sim.create("ffffffffffffffff-0000000000000001.wal").unwrap();
+    let before = sim.names();
+    assert!(matches!(open(&sim), Err(Error::Limit)));
+    assert_eq!(sim.names(), before);
+}
+
+#[test]
+fn a_frame_cannot_prove_its_own_durability() {
+    let sim = filled();
+    let before = sim.names();
+    let name = before.last().unwrap();
+    sim.overwrite(name, |b| {
+        let frame = &mut b[48..];
+        let length = u32::from_be_bytes(frame[4..8].try_into().unwrap()) as usize;
+        frame.copy_within(8..16, 16);
+        let mut sum = crc32fast::Hasher::new();
+        sum.update(&ID);
+        sum.update(&frame[..24]);
+        sum.update(&frame[28..28 + length]);
+        frame[24..28].copy_from_slice(&sum.finalize().to_be_bytes());
+    });
+    assert!(matches!(
+        open(&sim),
+        Err(Error::CorruptHistory { position: 7 })
+    ));
+    assert_eq!(sim.names(), before);
 }

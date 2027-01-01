@@ -21,12 +21,12 @@ struct Found<F> {
 
 impl<F> Found<F> {
     fn last(&self) -> u64 {
-        self.header.first + self.frames.len() as u64 - 1
+        self.header.first - 1 + self.frames.len() as u64
     }
 
     /// Split off the frames from `position` on.
     fn split(&mut self, position: u64) -> (Vec<Frame>, Vec<(usize, Vec<u8>)>) {
-        let keep = (position - self.header.first) as usize;
+        let keep = usize::try_from(position - self.header.first).unwrap_or(usize::MAX);
         let keep = keep.min(self.frames.len());
         let at = self.streams.partition_point(|(frame, _)| *frame < keep);
         let mut streams = self.streams.split_off(at);
@@ -54,6 +54,14 @@ fn recover<D: Disk>(disk: &D, id: &LogId) -> Result<(Vec<Segment<D::File>>, Inde
     let mut headers: Vec<_> = names.iter().filter_map(|n| Header::from_name(n)).collect();
     headers.sort_by_key(|h| h.generation);
     let newest = headers.last().ok_or(Error::Missing)?.generation;
+    let generation = newest.checked_add(1).ok_or(Error::Limit)?;
+    for pair in headers.windows(2) {
+        if pair[0].generation == pair[1].generation || pair[0].first > pair[1].first {
+            return Err(Error::CorruptHistory {
+                position: pair[1].first,
+            });
+        }
+    }
     let mut found: Vec<Found<D::File>> = vec![];
     let mut replaced = vec![];
     let mut tail = vec![];
@@ -94,10 +102,8 @@ fn recover<D: Disk>(disk: &D, id: &LogId) -> Result<(Vec<Segment<D::File>>, Inde
         f.offset = HEADER + bytes.len();
         bytes.extend(&tail[from..from + f.length]);
     }
-    for name in names.iter().filter(|n| n.ends_with(TEMPORARY)) {
-        disk.remove(name)?;
-    }
-    let copy = new_segment(disk, id, newest + 1, proven + 1, &bytes)?;
+    remove_temps(disk, &names)?;
+    let copy = new_segment(disk, id, generation, proven + 1, &bytes)?;
     // Only now is nothing needed from the files it replaces. If power loss
     // brings one back, the newer file still replaces it.
     let empty = found.pop_if(|f| f.frames.is_empty());
@@ -140,18 +146,22 @@ fn recover<D: Disk>(disk: &D, id: &LogId) -> Result<(Vec<Segment<D::File>>, Inde
 fn load<D: Disk>(disk: &D, id: &LogId, name: Header) -> Result<(Found<D::File>, Vec<u8>)> {
     let file = disk.open(&name.name())?;
     let size = disk.size(&file)?;
-    let bytes = disk.read(&file, 0, size as usize)?;
+    let length = isize::try_from(size).map_err(|_| Error::Limit)?;
+    let bytes = disk.read(&file, 0, length as usize)?;
     let damaged = |position| Error::CorruptHistory { position };
     match Header::decode(&bytes) {
         Some((owner, _)) if owner != *id => return Err(Error::WrongLog),
-        Some((_, header)) if header == name => {}
+        Some((_, header)) if header == name && header.generation > 0 && header.first > 0 => {}
         _ => return Err(damaged(name.first)),
     }
     let (mut frames, mut streams) = (vec![], vec![]);
     let mut offset = HEADER;
     while let Some(f) = frame::at(id, &bytes, offset) {
-        if f.position != name.first + frames.len() as u64 {
-            break;
+        // A checksum-valid frame at the wrong position, or one claiming
+        // its own sync, cannot be an interrupted append.
+        let expected = name.first + frames.len() as u64;
+        if f.position != expected || f.position == u64::MAX || f.synced >= f.position {
+            return Err(damaged(expected));
         }
         let records = frame::records(&bytes[offset..f.end()]);
         for record in records.ok_or(damaged(f.position))? {
