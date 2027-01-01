@@ -4,7 +4,7 @@ use crate::Record;
 pub const HEADER: usize = 48;
 pub const FRAME: usize = 28;
 const FILE_MAGIC: &[u8; 8] = b"ATTOWAL1";
-const FRAME_MAGIC: &[u8; 4] = b"AWF1";
+pub const FRAME_MAGIC: &[u8; 4] = b"AWF1";
 
 pub type LogId = [u8; 16];
 
@@ -62,6 +62,7 @@ pub struct Frame {
     pub synced: u64,
     pub offset: usize,
     pub length: usize,
+    pub checksum: u32,
 }
 
 impl Frame {
@@ -96,30 +97,26 @@ fn checksum(id: &LogId, head: &[u8], body: &[u8]) -> u32 {
     sum.finalize()
 }
 
-/// The valid frame that starts at `offset`, if there is one.
-pub fn at(id: &LogId, bytes: &[u8], offset: usize) -> Option<Frame> {
-    let rest = bytes.get(offset..)?;
-    if rest.len() < FRAME || &rest[..4] != FRAME_MAGIC {
+/// Only the envelope. Check the extent and checksum before trusting any field.
+pub fn prefix(head: &[u8], offset: usize) -> Option<Frame> {
+    if head.len() < FRAME || &head[..4] != FRAME_MAGIC {
         return None;
     }
-    let length = u32::from_be_bytes(rest[4..8].try_into().ok()?) as usize;
-    let body = rest[FRAME..].get(..length)?;
-    let sum = u32::from_be_bytes(rest[24..28].try_into().ok()?);
-    (checksum(id, &rest[..24], body) == sum).then(|| Frame {
-        position: word(rest, 8),
-        synced: word(rest, 16),
+    let body = u32::from_be_bytes(head[4..8].try_into().ok()?) as usize;
+    Some(Frame {
+        position: word(head, 8),
+        synced: word(head, 16),
         offset,
-        length: FRAME + length,
+        length: FRAME.checked_add(body)?,
+        checksum: u32::from_be_bytes(head[24..28].try_into().ok()?),
     })
 }
 
-/// Any valid frame at or after `offset`, found by searching every byte.
-pub fn search<'a>(
-    id: &'a LogId,
-    bytes: &'a [u8],
-    offset: usize,
-) -> impl Iterator<Item = Frame> + 'a {
-    (offset..bytes.len()).filter_map(|at_byte| at(id, bytes, at_byte))
+pub fn at(id: &LogId, bytes: &[u8], offset: usize) -> Option<Frame> {
+    let rest = bytes.get(offset..)?;
+    let f = prefix(rest, offset)?;
+    let body = rest.get(FRAME..f.length)?;
+    (checksum(id, &rest[..24], body) == f.checksum).then_some(f)
 }
 
 /// The records of a frame that `at` accepted.

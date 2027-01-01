@@ -22,7 +22,7 @@ pub enum Error {
     Exists,
     /// The files belong to a log with another ID.
     WrongLog,
-    /// A record that had been synced is damaged or gone. Nothing was changed.
+    /// History is inconsistent. Published segments are unchanged.
     CorruptHistory {
         position: u64,
     },
@@ -146,7 +146,7 @@ impl<D: Disk> Log<D> {
             return Err(Error::Full);
         }
         remove_temps(&disk, &names)?;
-        let segments = vec![new_segment(&disk, &id, 1, 1, &[])?];
+        let segments = vec![new_segment(&disk, &id, 1, 1, |_| Ok(0))?];
         Ok(Self::with(disk, id, limits, segments, Index::new()))
     }
 
@@ -362,7 +362,9 @@ impl<D: Disk> Log<D> {
     fn rotate(&mut self) -> Result<()> {
         self.sync()?;
         let generation = self.active().header.generation + 1;
-        let segment = new_segment(&self.disk, &self.id, generation, self.durable + 1, &[])?;
+        let segment = new_segment(&self.disk, &self.id, generation, self.durable + 1, |_| {
+            Ok(0)
+        })?;
         self.segments.push(segment);
         Ok(())
     }
@@ -381,28 +383,28 @@ fn remove_temps<D: Disk>(disk: &D, names: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Create a file holding `frames`. It is complete and synced before it gets its
+/// Fill a new file after its header. It is complete and synced before it gets its
 /// name, and the name is synced before anything is appended.
 fn new_segment<D: Disk>(
     disk: &D,
     id: &LogId,
     generation: u64,
     first: u64,
-    frames: &[u8],
-) -> io::Result<Segment<D::File>> {
+    fill: impl FnOnce(&D::File) -> Result<u64>,
+) -> Result<Segment<D::File>> {
     let header = Header { generation, first };
-    let mut bytes = header.encode(id);
-    bytes.extend(frames);
+
     let temporary = header.name() + TEMPORARY;
     let file = disk.create(&temporary)?;
-    disk.write(&file, 0, &bytes)?;
+    disk.write(&file, 0, &header.encode(id))?;
+    let size = HEADER as u64 + fill(&file)?;
     disk.sync(&file)?;
     disk.rename(&temporary, &header.name())?;
     disk.sync_names()?;
     Ok(Segment {
         header,
         file,
-        size: bytes.len() as u64,
+        size,
         last: first - 1,
     })
 }

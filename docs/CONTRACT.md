@@ -24,7 +24,8 @@ about actors, epochs or quorums.
 - **Files are never changed in place.** Batches are added at the end. A new file
   gets its real name only when it is complete, and from its first position on it
   replaces whatever older files hold.
-- **Damage is refused, not skipped.** `CorruptHistory` changes nothing on disk.
+- **Damage stops recovery.** A corrupt history leaves all published segments
+  intact. A failed copy may leave a temporary file for the next open to discard.
 - **A missing log is not an empty one.** `open` fails with `Missing`. A Raft
   voter that gets this must not vote under its old identity.
 - **Trimming needs readers.** `trim` removes whole files that every registered
@@ -45,7 +46,14 @@ Durable means on this node's disk. It does not mean committed: Raft decides that
   from guest code.
 - Calls block. There is no thread inside, and no way yet to sync while others
   append.
-- The position of every batch is kept in memory. Opening reads every file.
+- Recovery scans each file in windows of at most 64 KiB. It checks each
+  candidate frame across window boundaries and rechecks the bytes while
+  copying the uncertain tail. The copy is published only after a successful
+  file sync. A disk read error stops recovery even at the end of the log.
+- The window bounds individual recovery reads and writes. The index and
+  recovery metadata still grow with frame counts and stream keys. Ordinary
+  reads materialize the selected batches. Lowering the append limit leaves
+  previously valid larger frames readable.
 - Each `open` starts a new file.
 - One process at a time, on a local filesystem. Unix only.
 - A removed file at the very start looks like trimming.
