@@ -12,6 +12,8 @@ pub trait Disk {
     fn create(&self, name: &str) -> io::Result<Self::File>;
     fn open(&self, name: &str) -> io::Result<Self::File>;
     fn remove(&self, name: &str) -> io::Result<()>;
+    /// Guarded logs require atomic replacement of an existing ATTO.SYNC.
+    /// Until sync_names succeeds, either complete version may survive.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// Make created, renamed and removed names survive power loss.
     fn sync_names(&self) -> io::Result<()>;

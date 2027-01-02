@@ -56,6 +56,13 @@ impl Inode {
 }
 
 #[derive(Clone)]
+struct ReadFault {
+    offset: u64,
+    skip: usize,
+    replacement: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
 struct State {
     inodes: Vec<Inode>,
     names: BTreeMap<String, usize>,
@@ -64,6 +71,8 @@ struct State {
     done: usize,
     plan: Option<(usize, Fault)>,
     stopped: bool,
+    max_io: usize,
+    read_fault: Option<ReadFault>,
 }
 
 #[derive(Clone)]
@@ -79,6 +88,8 @@ impl Sim {
             done: 0,
             plan: None,
             stopped: false,
+            max_io: 0,
+            read_fault: None,
         })))
     }
     /// An independent copy of everything, including the cache.
@@ -92,6 +103,27 @@ impl Sim {
     pub fn plan(&self, at: usize, fault: Fault) {
         let mut s = self.0.borrow_mut();
         s.plan = Some((s.done + at, fault));
+    }
+    pub fn reset_max_io(&self) {
+        self.0.borrow_mut().max_io = 0;
+    }
+    pub fn max_io(&self) -> usize {
+        self.0.borrow().max_io
+    }
+    /// Fail a read at this offset after skipping this many matching reads.
+    pub fn fail_read(&self, offset: u64, skip: usize) {
+        self.0.borrow_mut().read_fault = Some(ReadFault {
+            offset,
+            skip,
+            replacement: None,
+        });
+    }
+    pub fn replace_read(&self, offset: u64, bytes: Vec<u8>) {
+        self.0.borrow_mut().read_fault = Some(ReadFault {
+            offset,
+            skip: 0,
+            replacement: Some(bytes),
+        });
     }
     pub fn operations(&self) -> usize {
         self.0.borrow().done
@@ -223,7 +255,10 @@ impl Disk for Sim {
         })
     }
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        assert!(!self.0.borrow().names.contains_key(to), "{to}");
+        assert!(
+            to == "ATTO.SYNC" || !self.0.borrow().names.contains_key(to),
+            "{to}"
+        );
         self.atomic(|s| {
             let inode = s.names.remove(from).unwrap();
             s.names.insert(to.into(), inode);
@@ -236,7 +271,20 @@ impl Disk for Sim {
         Ok(self.0.borrow().inodes[*file].cache.len() as u64)
     }
     fn read(&self, file: &usize, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        let s = self.0.borrow();
+        let mut s = self.0.borrow_mut();
+        s.max_io = s.max_io.max(length);
+        if let Some(fault) = &mut s.read_fault {
+            if fault.offset == offset {
+                if fault.skip == 0 {
+                    let bytes = fault.replacement.take();
+                    s.read_fault = None;
+                    let bytes = bytes.ok_or_else(failure)?;
+                    assert_eq!(bytes.len(), length);
+                    return Ok(bytes);
+                }
+                fault.skip -= 1;
+            }
+        }
         let bytes = s.inodes[*file].cache.get(offset as usize..).unwrap_or(&[]);
         Ok(bytes
             .get(..length)
@@ -244,6 +292,10 @@ impl Disk for Sim {
             .into())
     }
     fn write(&self, file: &usize, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        {
+            let mut s = self.0.borrow_mut();
+            s.max_io = s.max_io.max(bytes.len());
+        }
         let result = self.begin();
         let part = match result {
             Ok(()) => bytes.len(),

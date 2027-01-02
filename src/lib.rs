@@ -4,6 +4,8 @@
 mod disk;
 mod frame;
 mod recover;
+mod watermark;
+pub use recover::Recovery;
 
 pub use disk::{Directory, Disk};
 pub use frame::LogId;
@@ -22,7 +24,7 @@ pub enum Error {
     Exists,
     /// The files belong to a log with another ID.
     WrongLog,
-    /// A record that had been synced is damaged or gone. Nothing was changed.
+    /// History is inconsistent. Published segments are unchanged.
     CorruptHistory {
         position: u64,
     },
@@ -131,24 +133,48 @@ pub struct Log<D: Disk> {
     readers: BTreeMap<String, u64>,
     durable: u64,
     failed: bool,
+    guarded: bool,
 }
 
 impl<D: Disk> Log<D> {
     /// Start a new log. Use a random ID, and do not show it to guest code.
     pub fn create(disk: D, id: LogId, limits: Limits) -> Result<Self> {
-        match Self::open(disk, id, limits) {
-            Err((disk, Error::Missing)) => {
-                // Left by a `create` that never finished.
-                for name in disk.list()?.iter().filter(|n| n.ends_with(TEMPORARY)) {
-                    disk.remove(name)?;
-                }
-                let segments = vec![new_segment(&disk, &id, 1, 1, &[])?];
-                Ok(Self::with(disk, id, limits, segments, Index::new()))
-            }
-            Ok(_) => Err(Error::Exists),
-            Err((_, Error::WrongLog)) => Err(Error::Exists),
-            Err((_, error)) => Err(error),
+        Self::create_inner(disk, id, limits, false)
+    }
+
+    /// Start a log with a separate synced high-water mark. Reopen with
+    /// Recovery::guarded() so even loss of the marker itself is detected.
+    pub fn create_guarded(disk: D, id: LogId, limits: Limits) -> Result<Self> {
+        Self::create_inner(disk, id, limits, true)
+    }
+
+    fn create_inner(disk: D, id: LogId, limits: Limits, guarded: bool) -> Result<Self> {
+        // Opening publishes a new segment. An unsuccessful create must not
+        // recover, clean up or otherwise change an existing log.
+        let names = disk.list()?;
+        if names.iter().any(|name| {
+            Header::from_name(name).is_some()
+                || name == watermark::NAME
+                || (guarded && name == watermark::TEMP)
+        }) {
+            return Err(Error::Exists);
         }
+        if limits.total < HEADER as u64 {
+            return Err(Error::Full);
+        }
+        remove_temps(&disk, &names)?;
+        let segments = vec![new_segment(&disk, &id, 1, 1, |_| Ok(0))?];
+        if guarded {
+            watermark::publish(&disk, &id, 0)?;
+        }
+        Ok(Self::with(
+            disk,
+            id,
+            limits,
+            segments,
+            Index::new(),
+            guarded,
+        ))
     }
 
     /// The last position that is safe against power loss.
@@ -170,17 +196,28 @@ impl<D: Disk> Log<D> {
     /// success only after `sync_through` returns for this position.
     pub fn append(&mut self, batch: &[Record]) -> Result<u64> {
         self.usable()?;
-        let bytes: usize = batch
+        let bytes = batch
             .iter()
-            .map(|r| r.stream.len() + r.data.len() + 8)
-            .sum();
-        if batch.is_empty() || bytes > self.limits.batch {
+            .try_fold(0usize, |sum, r| {
+                sum.checked_add(8)?
+                    .checked_add(r.stream.len())?
+                    .checked_add(r.data.len())
+            })
+            .ok_or(Error::Limit)?;
+        // The encoded body includes a four-byte count and must fit a u32.
+        if batch.is_empty() || bytes > self.limits.batch || bytes > u32::MAX as usize - 4 {
             return Err(Error::Limit);
         }
         let turn = self.active().size >= self.limits.segment;
-        let extra = frame::FRAME + 4 + bytes + if turn { HEADER } else { 0 };
-        if self.size() + extra as u64 > self.limits.total {
+        let overhead = frame::FRAME + 4 + if turn { HEADER } else { 0 };
+        let extra = bytes.checked_add(overhead).ok_or(Error::Limit)?;
+        if extra as u64 > self.limits.total.saturating_sub(self.size()) {
             return Err(Error::Full);
+        }
+        // Reserve a successor for recovery, including after the last rotation.
+        if self.last() >= u64::MAX - 1 || (turn && self.active().header.generation >= u64::MAX - 1)
+        {
+            return Err(Error::Limit);
         }
         self.failed = true;
         if turn {
@@ -264,6 +301,10 @@ impl<D: Disk> Log<D> {
     /// Declare that `reader` still needs everything after `position`. Readers
     /// are not stored: register them all again after `open`, before `trim`.
     pub fn retain(&mut self, reader: &str, position: u64) -> Result<()> {
+        self.usable()?;
+        if position > self.durable {
+            return Err(Error::Limit);
+        }
         if position.saturating_add(1) < self.first() {
             return Err(Error::Trimmed {
                 first: self.first(),
@@ -304,6 +345,7 @@ impl<D: Disk> Log<D> {
         limits: Limits,
         segments: Vec<Segment<D::File>>,
         index: Index,
+        guarded: bool,
     ) -> Self {
         Self {
             durable: segments.last().expect("never empty").last,
@@ -313,7 +355,7 @@ impl<D: Disk> Log<D> {
             segments,
             index,
             readers: BTreeMap::new(),
-
+            guarded,
             failed: false,
         }
     }
@@ -333,7 +375,13 @@ impl<D: Disk> Log<D> {
     /// so a second sync could succeed without saving it.
     fn sync(&mut self) -> Result<()> {
         let through = self.last();
-        if let Err(cause) = self.disk.sync(&self.active().file) {
+        let result = self.disk.sync(&self.active().file).and_then(|()| {
+            if self.guarded && through > self.durable {
+                watermark::publish(&self.disk, &self.id, through)?;
+            }
+            Ok(())
+        });
+        if let Err(cause) = result {
             self.failed = true;
             return Err(Error::OutcomeUnknown {
                 durable: self.durable,
@@ -348,34 +396,49 @@ impl<D: Disk> Log<D> {
     fn rotate(&mut self) -> Result<()> {
         self.sync()?;
         let generation = self.active().header.generation + 1;
-        let segment = new_segment(&self.disk, &self.id, generation, self.durable + 1, &[])?;
+        let segment = new_segment(&self.disk, &self.id, generation, self.durable + 1, |_| {
+            Ok(0)
+        })?;
         self.segments.push(segment);
         Ok(())
     }
 }
 
-/// Create a file holding `frames`. It is complete and synced before it gets its
+fn remove_temps<D: Disk>(disk: &D, names: &[String]) -> io::Result<()> {
+    for name in names {
+        if name
+            .strip_suffix(TEMPORARY)
+            .and_then(Header::from_name)
+            .is_some()
+        {
+            disk.remove(name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fill a new file after its header. It is complete and synced before it gets its
 /// name, and the name is synced before anything is appended.
 fn new_segment<D: Disk>(
     disk: &D,
     id: &LogId,
     generation: u64,
     first: u64,
-    frames: &[u8],
-) -> io::Result<Segment<D::File>> {
+    fill: impl FnOnce(&D::File) -> Result<u64>,
+) -> Result<Segment<D::File>> {
     let header = Header { generation, first };
-    let mut bytes = header.encode(id);
-    bytes.extend(frames);
+
     let temporary = header.name() + TEMPORARY;
     let file = disk.create(&temporary)?;
-    disk.write(&file, 0, &bytes)?;
+    disk.write(&file, 0, &header.encode(id))?;
+    let size = HEADER as u64 + fill(&file)?;
     disk.sync(&file)?;
     disk.rename(&temporary, &header.name())?;
     disk.sync_names()?;
     Ok(Segment {
         header,
         file,
-        size: bytes.len() as u64,
+        size,
         last: first - 1,
     })
 }
