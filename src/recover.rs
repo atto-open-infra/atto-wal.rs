@@ -37,21 +37,79 @@ impl<F> Found<F> {
 
 pub(crate) type Index = HashMap<Vec<u8>, BTreeMap<u64, Place>>;
 
+/// Admission limits for rebuilding the index. Count even superseded files
+/// and duplicate keys, before allocating them. Independent of append limits.
+#[derive(Clone, Copy, Debug)]
+pub struct Recovery {
+    pub require_watermark: bool,
+    pub max_segments: usize,
+    pub max_records: usize,
+    pub max_key_bytes: usize,
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self {
+            require_watermark: false,
+            max_segments: usize::MAX,
+            max_records: usize::MAX,
+            max_key_bytes: usize::MAX,
+        }
+    }
+}
+
+impl Recovery {
+    pub fn guarded() -> Self {
+        Self {
+            require_watermark: true,
+            ..Self::default()
+        }
+    }
+}
+
 impl<D: Disk> Log<D> {
     /// Open an existing log. Every batch ever reported durable is there, or
     /// this fails. Later batches may be there too, each one whole.
     /// On failure the disk is returned.
     pub fn open(disk: D, id: LogId, limits: Limits) -> std::result::Result<Self, (D, Error)> {
-        match recover(&disk, &id) {
-            Ok((segments, index)) => Ok(Self::with(disk, id, limits, segments, index)),
+        Self::open_with(disk, id, limits, Recovery::default())
+    }
+
+    /// A present watermark is always enforced. Require it explicitly when
+    /// opening an installation known to have been created with create_guarded.
+    pub fn open_with(
+        disk: D,
+        id: LogId,
+        limits: Limits,
+        options: Recovery,
+    ) -> std::result::Result<Self, (D, Error)> {
+        match recover(&disk, &id, options) {
+            Ok((segments, index, guarded)) => {
+                Ok(Self::with(disk, id, limits, segments, index, guarded))
+            }
             Err(error) => Err((disk, error)),
         }
     }
 }
 
-fn recover<D: Disk>(disk: &D, id: &LogId) -> Result<(Vec<Segment<D::File>>, Index)> {
+type Recovered<F> = (Vec<Segment<F>>, Index, bool);
+
+fn recover<D: Disk>(disk: &D, id: &LogId, mut budget: Recovery) -> Result<Recovered<D::File>> {
     let names = disk.list()?;
-    let mut headers: Vec<_> = names.iter().filter_map(|n| Header::from_name(n)).collect();
+    let mark = if names.iter().any(|s| s == watermark::NAME) {
+        Some(watermark::read(disk, id)?)
+    } else if budget.require_watermark {
+        return Err(Error::Missing);
+    } else {
+        None
+    };
+    let mut headers = Vec::new();
+    for header in names.iter().filter_map(|n| Header::from_name(n)) {
+        if headers.len() == budget.max_segments {
+            return Err(Error::Limit);
+        }
+        headers.push(header);
+    }
     headers.sort_by_key(|h| h.generation);
     let newest = headers.last().ok_or(Error::Missing)?.generation;
     let generation = newest.checked_add(1).ok_or(Error::Limit)?;
@@ -65,7 +123,7 @@ fn recover<D: Disk>(disk: &D, id: &LogId) -> Result<(Vec<Segment<D::File>>, Inde
     let mut found: Vec<Found<D::File>> = vec![];
     let mut replaced = vec![];
     for header in headers {
-        let file = load(disk, id, header)?;
+        let file = load(disk, id, header, &mut budget)?;
         // The newer file has everything from its first position on.
         while let Some(older) = found.pop_if(|older| older.header.first >= header.first) {
             replaced.push(older.header.name());
@@ -83,6 +141,10 @@ fn recover<D: Disk>(disk: &D, id: &LogId) -> Result<(Vec<Segment<D::File>>, Inde
     }
     let newest_file = found.last_mut().expect("there is a header");
     let last = newest_file.last();
+    // Check the floor before cleanup or publishing any replacement.
+    if mark.is_some_and(|through| last < through) {
+        return Err(Error::CorruptHistory { position: last + 1 });
+    }
     let end = newest_file.frames.last().map_or(HEADER, Frame::end);
     // Later frames may prove that the damaged one had been synced.
     if Window::new(disk, &newest_file.file, newest_file.size).proves_gap(id, end, last)? {
@@ -131,6 +193,16 @@ fn recover<D: Disk>(disk: &D, id: &LogId) -> Result<(Vec<Segment<D::File>>, Inde
         }
         Ok((dest - HEADER) as u64)
     })?;
+    if let Some(through) = mark {
+        if names.iter().any(|s| s == watermark::TEMP) {
+            disk.remove(watermark::TEMP)?;
+        }
+        // open makes even complete but previously uncertain frames durable.
+        // new_segment synced the data and namespace before this publication.
+        if last > through {
+            watermark::publish(disk, id, last)?;
+        }
+    }
     // Only now is nothing needed from the files it replaces. If power loss
     // brings one back, the newer file still replaces it.
     let empty = found.pop_if(|f| f.frames.is_empty());
@@ -166,11 +238,16 @@ fn recover<D: Disk>(disk: &D, id: &LogId) -> Result<(Vec<Segment<D::File>>, Inde
             last,
         });
     }
-    Ok((segments, index))
+    Ok((segments, index, mark.is_some()))
 }
 
 /// Read one file and its consecutive valid frames.
-fn load<D: Disk>(disk: &D, id: &LogId, name: Header) -> Result<Found<D::File>> {
+fn load<D: Disk>(
+    disk: &D,
+    id: &LogId,
+    name: Header,
+    budget: &mut Recovery,
+) -> Result<Found<D::File>> {
     let file = disk.open(&name.name())?;
     let size = disk.size(&file)?;
     isize::try_from(size).map_err(|_| Error::Limit)?;
@@ -193,7 +270,7 @@ fn load<D: Disk>(disk: &D, id: &LogId, name: Header) -> Result<Found<D::File>> {
         if f.position != expected || f.position == u64::MAX || f.synced >= f.position {
             return Err(damaged(expected));
         }
-        input.streams(f, |stream| streams.push((frames.len(), stream)))?;
+        input.streams(f, budget, |stream| streams.push((frames.len(), stream)))?;
         offset = f.end();
         frames.push(f);
     }
@@ -298,7 +375,12 @@ impl<'a, D: Disk> Window<'a, D> {
     }
 
     /// Parse a checked frame without copying its values into the index.
-    fn streams(&mut self, f: Frame, mut add: impl FnMut(Vec<u8>)) -> Result<()> {
+    fn streams(
+        &mut self,
+        f: Frame,
+        budget: &mut Recovery,
+        mut add: impl FnMut(Vec<u8>),
+    ) -> Result<()> {
         let damaged = || Error::CorruptHistory {
             position: f.position,
         };
@@ -315,11 +397,13 @@ impl<'a, D: Disk> Window<'a, D> {
         if count == 0 {
             return Err(damaged());
         }
+        budget.max_records = budget.max_records.checked_sub(count).ok_or(Error::Limit)?;
         for _ in 0..count {
             let len = number(self, &mut pos)?;
             if len > f.end() - pos {
                 return Err(damaged());
             }
+            budget.max_key_bytes = budget.max_key_bytes.checked_sub(len).ok_or(Error::Limit)?;
             let mut stream = Vec::new();
             stream.try_reserve_exact(len).map_err(|_| Error::Limit)?;
             let end = pos + len;

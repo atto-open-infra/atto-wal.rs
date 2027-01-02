@@ -4,6 +4,8 @@
 mod disk;
 mod frame;
 mod recover;
+mod watermark;
+pub use recover::Recovery;
 
 pub use disk::{Directory, Disk};
 pub use frame::LogId;
@@ -131,15 +133,30 @@ pub struct Log<D: Disk> {
     readers: BTreeMap<String, u64>,
     durable: u64,
     failed: bool,
+    guarded: bool,
 }
 
 impl<D: Disk> Log<D> {
     /// Start a new log. Use a random ID, and do not show it to guest code.
     pub fn create(disk: D, id: LogId, limits: Limits) -> Result<Self> {
+        Self::create_inner(disk, id, limits, false)
+    }
+
+    /// Start a log with a separate synced high-water mark. Reopen with
+    /// Recovery::guarded() so even loss of the marker itself is detected.
+    pub fn create_guarded(disk: D, id: LogId, limits: Limits) -> Result<Self> {
+        Self::create_inner(disk, id, limits, true)
+    }
+
+    fn create_inner(disk: D, id: LogId, limits: Limits, guarded: bool) -> Result<Self> {
         // Opening publishes a new segment. An unsuccessful create must not
         // recover, clean up or otherwise change an existing log.
         let names = disk.list()?;
-        if names.iter().any(|name| Header::from_name(name).is_some()) {
+        if names.iter().any(|name| {
+            Header::from_name(name).is_some()
+                || name == watermark::NAME
+                || (guarded && name == watermark::TEMP)
+        }) {
             return Err(Error::Exists);
         }
         if limits.total < HEADER as u64 {
@@ -147,7 +164,17 @@ impl<D: Disk> Log<D> {
         }
         remove_temps(&disk, &names)?;
         let segments = vec![new_segment(&disk, &id, 1, 1, |_| Ok(0))?];
-        Ok(Self::with(disk, id, limits, segments, Index::new()))
+        if guarded {
+            watermark::publish(&disk, &id, 0)?;
+        }
+        Ok(Self::with(
+            disk,
+            id,
+            limits,
+            segments,
+            Index::new(),
+            guarded,
+        ))
     }
 
     /// The last position that is safe against power loss.
@@ -318,6 +345,7 @@ impl<D: Disk> Log<D> {
         limits: Limits,
         segments: Vec<Segment<D::File>>,
         index: Index,
+        guarded: bool,
     ) -> Self {
         Self {
             durable: segments.last().expect("never empty").last,
@@ -327,7 +355,7 @@ impl<D: Disk> Log<D> {
             segments,
             index,
             readers: BTreeMap::new(),
-
+            guarded,
             failed: false,
         }
     }
@@ -347,7 +375,13 @@ impl<D: Disk> Log<D> {
     /// so a second sync could succeed without saving it.
     fn sync(&mut self) -> Result<()> {
         let through = self.last();
-        if let Err(cause) = self.disk.sync(&self.active().file) {
+        let result = self.disk.sync(&self.active().file).and_then(|()| {
+            if self.guarded && through > self.durable {
+                watermark::publish(&self.disk, &self.id, through)?;
+            }
+            Ok(())
+        });
+        if let Err(cause) = result {
             self.failed = true;
             return Err(Error::OutcomeUnknown {
                 durable: self.durable,

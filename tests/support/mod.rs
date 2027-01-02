@@ -255,7 +255,10 @@ impl Disk for Sim {
         })
     }
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        assert!(!self.0.borrow().names.contains_key(to), "{to}");
+        assert!(
+            to == "ATTO.SYNC" || !self.0.borrow().names.contains_key(to),
+            "{to}"
+        );
         self.atomic(|s| {
             let inode = s.names.remove(from).unwrap();
             s.names.insert(to.into(), inode);
