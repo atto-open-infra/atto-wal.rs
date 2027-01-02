@@ -49,3 +49,20 @@ This component implements mechanisms behind public Atto core/standard-library co
 ## Implementation and telemetry gates
 
 Rust first, progressively adopt Atto; full AOT, zero-GC capable deterministic reclamation, no interpreter fallback; JIT only for optimization/instrumentation. Python is blacklisted in source, tests, scripts, build and CI; enforce automatically. Pin dependencies, use least privilege, record AI provenance and qualify negative tests, cancellation and bounded resources. Use atto-telemetry.rs for bounded OpenTelemetry instrumentation of versioned checksummed log, durable flush and replay latency; propagate W3C context, link durable segments, redact secrets, bound metric cardinality and isolate tenants. Optional OTLP export must not compromise correctness. Distinguish proposed from implemented and verified capabilities.
+
+### Reproduce the guarded recovery memory check
+
+On Linux, choose a disk with at least 3 GiB free for the temporary directory.
+The following builds first, then limits only the example process to 64 MiB of
+virtual address space. The example writes 2,048 one-MiB payloads, syncs once,
+reopens with recovery budgets, verifies every byte and prints peak resident
+memory when available. It removes its temporary directory on normal exit.
+
+```bash
+cargo build --release --locked --example guarded_recovery
+(ulimit -v 65536 && TMPDIR="$PWD" ./target/release/examples/guarded_recovery)
+```
+
+This is a single-stream workload with few index entries. Measure other
+record sizes and key distributions separately. The limit excludes the OS
+page cache and is not a general memory guarantee.
